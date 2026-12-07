@@ -43,6 +43,82 @@ Formulas are rebuilt: last sale $/door, last sale $/SF, list price/unit, and pip
 
 Not carried over: the Single Family Homes workspace, the Vibe test boards, the empty Quotes & Invoices board, subitem boards (all empty), and file attachments.
 
+## Working faster
+
+- **Search everything.** Press Ctrl+K (Cmd+K on a Mac) or "/" anywhere, or click Search. Type a name, address, owner, phone, or email. Arrow keys move, Enter opens the record.
+- **Change many records at once.** Tick rows on any table (or tick the box in the header, then "Select all that match" to take everything the current search and filters find). The black bar that appears can change a field on all of them, delete them, or, on Properties, add them to a call list. A backup is saved automatically before a delete of more than 20 records.
+- **Build a call list.** Filter Properties (for example a county and a minimum unit count), select the rows, and choose "Add to call list". Properties already on that list are skipped.
+- **Work a call list.** On Call lists, pick a list and press "Start calling". Each entry shows the owner's phone number, the property facts, and earlier notes. Type what was said, set a follow-up date if you want one, and click how it went. That one click updates the entry, adds a dated line to its notes, writes the call to the Activity log, and moves to the next entry.
+
+## Connect Claude or another AI assistant
+
+The CRM has two doors for AI tools. Both work only on this computer and neither needs the internet.
+
+### 1. The connector (best for Claude)
+
+`mcp_server.py` is a small program that an AI app starts on its own. It speaks MCP, the standard way AI assistants plug into tools, and it reads and writes the same `data/crm.db` file. The CRM window does not need to be open.
+
+The assistant can then answer things like "who owns the most units in Hamilton County", "what is overdue", "log a call with Dana and set a follow-up for Friday", or "add a note to 100 Sample St".
+
+**Claude Desktop** (Mac or Windows): open Settings, then Developer, then "Edit Config", and add this to `claude_desktop_config.json`. Use the real path to this folder. Restart Claude Desktop afterwards.
+
+```json
+{
+  "mcpServers": {
+    "parlato-crm": {
+      "command": "python3",
+      "args": ["/full/path/to/crm/mcp_server.py"]
+    }
+  }
+}
+```
+
+On Windows use `"command": "python"` and a path like `"C:\\Users\\you\\crm\\mcp_server.py"`.
+
+**Claude Code** (terminal):
+
+```
+claude mcp add parlato-crm -- python3 /full/path/to/crm/mcp_server.py
+```
+
+Other assistants that support MCP (many do) take the same command and path.
+
+What the assistant gets:
+
+| Tool | What it does |
+| --- | --- |
+| `crm_overview` | Tables, fields, dropdown values, link types, record counts |
+| `crm_find` | Search every table at once |
+| `crm_list` | Filter, sort, and page through one table |
+| `crm_get` | One record with its links and notes |
+| `crm_today` | Tasks due, call follow-ups due, pipeline by stage, recent activity |
+| `crm_sql` | Read-only SQL for counts and totals |
+| `crm_create`, `crm_update` | Add or change a record |
+| `crm_link` | Link or unlink two records |
+| `crm_add_note` | Add a note to a record |
+| `crm_log_call` | Record the result of a call list entry |
+
+Safety:
+
+- There is no delete tool. An assistant cannot remove records through the connector.
+- To let an assistant look but change nothing, add `"--read-only"` after the path in `args`.
+- Your records stay in the file on this computer. Whatever the assistant reads in order to answer you is sent to that assistant's provider as part of the conversation, the same as anything else you show it. Use `--read-only`, or do not connect it, if that is not acceptable for some data.
+- Claude on the web (claude.ai in a browser) cannot reach a program on your computer. Use Claude Desktop or Claude Code.
+
+### 2. The local web API (for scripts and anything else)
+
+While the CRM is running, everything the screens do is available at `http://localhost:8765/api/`. Open `http://localhost:8765/api/help` for the full list. Examples:
+
+```
+curl "http://localhost:8765/api/find?q=meridian"
+curl "http://localhost:8765/api/list/properties?f.county=Hamilton&min.units=50&sort=-units"
+curl -X POST http://localhost:8765/api/record/tasks \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Send valuation", "due_date": "2027-01-15", "status": "To Do"}'
+```
+
+The CRM does not need Claude or any AI to work. These are optional.
+
 ## Bring your data over from monday
 
 Do this once the empty app looks right to you.
@@ -94,6 +170,7 @@ Good to know:
 
 ```
 server.py          the app (web server, database, automations)
+mcp_server.py      connector for Claude and other AI assistants
 schema.py          tables, fields, dropdown options, links
 import_monday.py   one-time copy from monday
 static/            what the browser shows

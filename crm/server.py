@@ -547,6 +547,199 @@ def search(db, entity, q):
             for r in rows]
 
 
+def find(db, q, limit=8):
+    """Search every table at once. Used by the search box and by AI tools."""
+    out = []
+    if not (q or "").strip():
+        return out
+    for entity in ENTITIES:
+        where, args = build_where(entity, {"q": [q]})
+        for r in db.execute(
+                f'SELECT * FROM "{entity}"{where} ORDER BY name COLLATE NOCASE '
+                "LIMIT ?", [*args, int(limit)]):
+            out.append({"entity": entity, "id": r["id"], "name": r["name"],
+                        "sub": subtitle(entity, r)})
+    return out
+
+
+def link_records(db, rel_key, a_id, b_id, remove=False):
+    r = REL.get(rel_key)
+    if not r:
+        raise ApiError(400, f"Unknown link: {rel_key}")
+    a_id, b_id = int(a_id), int(b_id)
+    if remove:
+        db.execute("DELETE FROM links WHERE rel = ? AND a_id = ? AND b_id = ?",
+                   [r["key"], a_id, b_id])
+        return {"ok": True}
+    for table, rid in ((r["a"], a_id), (r["b"], b_id)):
+        if not db.execute(f'SELECT 1 FROM "{table}" WHERE id = ?',
+                          [rid]).fetchone():
+            raise ApiError(404, f"No record {rid} in {table}")
+    set_links(db, r["a"], a_id, {r["key"]: [b_id]})
+    return {"ok": True}
+
+
+def add_comment(db, entity, rid, text):
+    entity_or_404(entity)
+    text = str(text or "").strip()
+    if not text:
+        raise ApiError(400, "Note is empty")
+    if not db.execute(f'SELECT 1 FROM "{entity}" WHERE id = ?',
+                      [int(rid)]).fetchone():
+        raise ApiError(404, "Record not found")
+    db.execute("INSERT INTO comments (entity, record_id, body, created_at) "
+               "VALUES (?, ?, ?, ?)", [entity, int(rid), text, now()])
+    return {"ok": True}
+
+
+def resolve_ids(db, entity, body):
+    """Records a bulk action applies to: explicit ids, or a list filter."""
+    if isinstance(body.get("ids"), list):
+        return [int(i) for i in body["ids"]]
+    flt = body.get("filter")
+    if isinstance(flt, dict):
+        where, args = build_where(
+            entity, {k: [str(v)] for k, v in flt.items()})
+        return [r[0] for r in db.execute(
+            f'SELECT id FROM "{entity}"{where}', args)]
+    raise ApiError(400, "Give ids or a filter")
+
+
+def bulk(db, entity, body):
+    """One action on many records: set fields, delete, or add to a call list."""
+    entity_or_404(entity)
+    ids = resolve_ids(db, entity, body)
+    action = body.get("action")
+    if action == "set":
+        values = clean_fields(entity, body.get("values") or {})
+        if not values or "name" in values:
+            raise ApiError(400, "Choose a field to change")
+        sets = ", ".join(f'"{k}" = ?' for k in values)
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            db.execute(
+                f'UPDATE "{entity}" SET {sets}, updated_at = ? WHERE id IN '
+                f'({",".join("?" * len(chunk))})',
+                [*values.values(), now(), *chunk])
+        if entity in ("dealflow", "activities"):
+            for rid in ids:
+                after_save(db, entity, rid, values)
+        return {"count": len(ids)}
+    if action == "delete":
+        if len(ids) > 20:
+            backup_now()  # a large delete is easy to regret
+        for rid in ids:
+            delete_record(db, entity, rid)
+        return {"count": len(ids)}
+    if action == "call_list":
+        if entity != "properties":
+            raise ApiError(400, "Only properties go on a call list")
+        name = str(body.get("list") or "").strip()
+        if not name:
+            raise ApiError(400, "Name the call list")
+        have = {r[0] for r in db.execute(
+            "SELECT l.b_id FROM links l JOIN calls c ON c.id = l.a_id "
+            "WHERE l.rel = 'call_property' AND c.grp = ?", [name])}
+        added = 0
+        for pid in ids:
+            p = db.execute("SELECT name FROM properties WHERE id = ?",
+                           [pid]).fetchone()
+            if not p or pid in have:
+                continue
+            cid = insert(db, "calls", dict(
+                name=p["name"], grp=name, call_status="To Call",
+                priority=clean(field("calls", "priority"),
+                               body.get("priority")) or "Medium"))
+            set_links(db, "calls", cid, {"call_property": [pid]})
+            added += 1
+        return {"count": added, "skipped": len(ids) - added}
+    raise ApiError(400, "Unknown action")
+
+
+# Result of a call -> (call status, activity outcome).
+CALL_RESULTS = {
+    "No answer": ("Called", "No Answer"),
+    "Left voicemail": ("Left Voicemail", "No Answer"),
+    "Connected": ("Connected", None),
+    "Interested": ("Connected", "Interested"),
+    "Call back": ("Follow Up", "Call Back"),
+    "Not interested": ("Not Interested", "Not Interested"),
+}
+
+
+def log_call(db, rid, body):
+    """Record the result of working one call list entry.
+
+    Updates the entry (status, next follow-up, dated line in the call notes)
+    and writes the call to the activity log, linked to the property and, if
+    given, the contact who was called.
+    """
+    call = db.execute("SELECT * FROM calls WHERE id = ?", [rid]).fetchone()
+    if not call:
+        raise ApiError(404, "Record not found")
+    result = body.get("result")
+    if result not in CALL_RESULTS:
+        raise ApiError(400, "Result must be one of: " + ", ".join(CALL_RESULTS))
+    status, outcome = CALL_RESULTS[result]
+    notes = str(body.get("notes") or "").strip()
+    follow = clean(field("calls", "next_follow_up"), body.get("next_follow_up"))
+    line = f"{today()} {result}" + (f": {notes}" if notes else "")
+    db.execute(
+        "UPDATE calls SET call_status = ?, next_follow_up = ?, call_notes = ?, "
+        "updated_at = ? WHERE id = ?",
+        [status, follow, "\n".join(x for x in (line, call["call_notes"]) if x),
+         now(), rid])
+    aid = insert(db, "activities", dict(
+        name=f"Call: {call['name']}", type="Call", outcome=outcome,
+        date=today(), notes=notes or None))
+    links = {"activity_building": linked_ids(db, "call_property", rid)}
+    if body.get("contact_id"):
+        cid = int(body["contact_id"])
+        if db.execute("SELECT 1 FROM contacts WHERE id = ?", [cid]).fetchone():
+            links["activity_contact"] = [cid]
+    set_links(db, "activities", aid, links)
+    return dict(get_record(db, "calls", rid), activity_id=aid)
+
+
+def api_help():
+    """A plain description of the HTTP API, for scripts and AI tools."""
+    return {
+        "about": "Parlato CRM local API. JSON in, JSON out. Only reachable "
+                 "from this computer. Send Content-Type: application/json on "
+                 "every request that is not a GET.",
+        "tables": {name: {"label": e["label"],
+                          "fields": {f["key"]: f["type"] for f in e["fields"]}}
+                   for name, e in ENTITIES.items()},
+        "links": {r["key"]: f'{r["a"]} (a_id) -> {r["b"]} (b_id)'
+                  for r in RELATIONS},
+        "endpoints": {
+            "GET /api/meta": "Full schema with dropdown options and counts.",
+            "GET /api/dashboard": "Tasks due, call follow-ups due, pipeline "
+                                  "by stage, recent activity.",
+            "GET /api/find?q=": "Search every table at once.",
+            "GET /api/list/{table}": "Rows. Query: q, f.<field>=value or "
+                "(blank), min.<field>, max.<field>, sort=<field> or -<field>, "
+                "limit (max 1000), offset.",
+            "GET /api/record/{table}/{id}": "One record with links and notes.",
+            "POST /api/record/{table}": "Create. Body: fields, plus optional "
+                                        '"_links": {link: [ids]}.',
+            "PATCH /api/record/{table}/{id}": "Change the fields you send.",
+            "DELETE /api/record/{table}/{id}": "Delete one record.",
+            "POST /api/link, /api/unlink": 'Body: {"rel", "a_id", "b_id"}.',
+            "POST /api/comment": 'Add a note. Body: {"entity", "record_id", '
+                                 '"body"}.',
+            "POST /api/call/{id}": "Log the result of a call list entry. "
+                'Body: {"result": one of ' + ", ".join(CALL_RESULTS) +
+                ', "notes", "next_follow_up", "contact_id"}.',
+            "POST /api/bulk/{table}": 'Body: {"ids": [...]} or {"filter": '
+                '{same keys as the list query}}, plus "action": "set" with '
+                '"values", "delete", or "call_list" with "list" (properties).',
+            "GET /api/export/{table}.csv": "Whole table as CSV.",
+            "POST /api/backup": "Save a backup now.",
+        },
+    }
+
+
 def export_csv(db, entity):
     """Every field, every imported extra column, and linked record names."""
     ent = entity_or_404(entity)
@@ -645,7 +838,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(result)
         except ApiError as e:
             self.send_json({"error": e.message}, e.status)
-        except (ValueError, sqlite3.IntegrityError) as e:
+        except (ValueError, TypeError, sqlite3.IntegrityError) as e:
             self.send_json({"error": str(e)}, 400)
         except Exception as e:  # keep the server alive, report the problem
             sys.stderr.write(f"Error on {self.path}: {e!r}\n")
@@ -666,6 +859,10 @@ class Handler(BaseHTTPRequestHandler):
                 return list_records(db, parts[1], params)
             if head == "record" and len(parts) == 3:
                 return get_record(db, parts[1], int(parts[2]))
+            if head == "find":
+                return find(db, (params.get("q") or [""])[0])
+            if head == "help":
+                return api_help()
             if head == "search":
                 return search(db, (params.get("entity") or [""])[0],
                               (params.get("q") or [""])[0])
@@ -685,30 +882,16 @@ class Handler(BaseHTTPRequestHandler):
             return delete_record(db, parts[1], int(parts[2]))
         elif m == "POST" and head in ("link", "unlink"):
             b = self.body()
-            r = REL.get(b.get("rel"))
-            if not r:
-                raise ApiError(400, "Unknown link")
-            a_id, b_id = int(b["a_id"]), int(b["b_id"])
-            if head == "link":
-                for table, rid in ((r["a"], a_id), (r["b"], b_id)):
-                    if not db.execute(f'SELECT 1 FROM "{table}" WHERE id = ?',
-                                      [rid]).fetchone():
-                        raise ApiError(404, "Record not found")
-                set_links(db, r["a"], a_id, {r["key"]: [b_id]})
-            else:
-                db.execute("DELETE FROM links WHERE rel = ? AND a_id = ? "
-                           "AND b_id = ?", [r["key"], a_id, b_id])
-            return {"ok": True}
+            return link_records(db, b.get("rel"), b.get("a_id"), b.get("b_id"),
+                                remove=head == "unlink")
         elif m == "POST" and head == "comment":
             b = self.body()
-            entity_or_404(b.get("entity"))
-            text = str(b.get("body") or "").strip()
-            if not text:
-                raise ApiError(400, "Note is empty")
-            db.execute("INSERT INTO comments (entity, record_id, body, "
-                       "created_at) VALUES (?, ?, ?, ?)",
-                       [b["entity"], int(b["record_id"]), text, now()])
-            return {"ok": True}
+            return add_comment(db, b.get("entity"), b.get("record_id"),
+                               b.get("body"))
+        elif m == "POST" and head == "bulk" and len(parts) == 2:
+            return bulk(db, parts[1], self.body())
+        elif m == "POST" and head == "call" and len(parts) == 2:
+            return log_call(db, int(parts[1]), self.body())
         elif m == "DELETE" and head == "comment" and len(parts) == 2:
             self.body()
             db.execute("DELETE FROM comments WHERE id = ?", [int(parts[1])])

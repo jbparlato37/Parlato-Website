@@ -179,7 +179,13 @@ function ask(title, fields, okLabel = 'Save') {
             f.options.map((o) => h('option', { value: o, selected: o === f.value }, o)))
           : h('input', { id, type: f.type || 'text', value: f.value || '',
             required: !!f.required, autofocus: i === 0 });
-        return h('div', { class: 'fld' }, h('label', { htmlFor: id }, f.label), inputs[f.key]);
+        let hints = null;
+        if (f.suggest) {  // free text, with existing values offered as you type
+          hints = h('datalist', { id: id + '-list' }, f.suggest.map((o) => h('option', { value: o })));
+          inputs[f.key].setAttribute('list', id + '-list');
+          inputs[f.key].setAttribute('autocomplete', 'off');
+        }
+        return h('div', { class: 'fld' }, h('label', { htmlFor: id }, f.label), inputs[f.key], hints);
       }),
       h('div', { class: 'row' },
         h('button', { class: 'btn quiet', type: 'button', onclick: () => dlg.close('no') }, 'Cancel'),
@@ -229,7 +235,8 @@ function route() {
   const name = location.hash.split('/')[1] || 'home';
   renderNav();
   reloadList = () => {};
-  if (META.entities[name]) renderList(name);
+  if (name === 'calls' && location.hash.split('/')[2] === 'work') renderCallMode();
+  else if (META.entities[name]) renderList(name);
   else renderHome();
   $('#main').focus({ preventScroll: true });
 }
@@ -301,14 +308,26 @@ function renderList(entity) {
   const e = ent(entity);
   const v = views[entity] || (views[entity] = {
     q: '', f: {}, min: {}, max: {}, sort: e.sort, offset: 0,
-    mode: e.board ? 'board' : 'table',
+    mode: e.board ? 'board' : 'table', sel: new Set(), all: false,
   });
   const main = $('#main');
   const count = h('span', { class: 'count' });
   const body = h('div', { class: 'scroll' });
   const pager = h('div', { class: 'pager', hidden: true });
+  const bar = h('div', { class: 'bulk', hidden: true });
   let timer;
-  const changed = () => { v.offset = 0; load(); };
+  let last = { total: 0, rows: [] };
+  const changed = () => { v.offset = 0; v.sel.clear(); v.all = false; load(); };
+  // The current search and filters, in the form the server expects.
+  const params = () => {
+    const o = {};
+    if (v.q) o.q = v.q;
+    for (const [k, val] of Object.entries(v.f)) if (val) o['f.' + k] = val;
+    for (const side of ['min', 'max']) {
+      for (const [k, val] of Object.entries(v[side])) if (val) o[`${side}.${k}`] = val;
+    }
+    return o;
+  };
 
   const search = h('input', { type: 'search', placeholder: `Search ${e.label.toLowerCase()}`,
     value: v.q, 'aria-label': 'Search',
@@ -337,25 +356,73 @@ function renderList(entity) {
       h('div', { class: 'head-row' }, h('h1', null, e.label), count,
         h('div', { class: 'actions' }, modeBtn,
           h('a', { class: 'btn quiet', href: `/api/export/${entity}.csv` }, 'Export CSV'),
-          h('button', { class: 'btn primary', type: 'button',
+          entity === 'calls' && h('a', { class: 'btn primary', href: '#/calls/work' }, 'Start calling'),
+          h('button', { class: entity === 'calls' ? 'btn quiet' : 'btn primary', type: 'button',
             onclick: () => newRecord(entity, entity === 'activities'
               ? { date: META.today, type: 'Call' }
               : entity === 'tasks' ? { status: 'To Do', priority: 'Medium', source: 'Manual' } : {}) },
           `New ${e.singular.toLowerCase()}`))),
       h('div', { class: 'toolbar' }, search, filters, ranges)),
-    body, pager);
+    bar, body, pager);
 
   const whole = entity === 'tasks' || v.mode === 'board';
+  const selectable = !whole;
+
+  // Actions on the ticked rows, or on everything that matches the filter.
+  function renderBar() {
+    const n = v.all ? last.total : v.sel.size;
+    bar.hidden = !selectable || !n;
+    if (bar.hidden) return;
+    const recs = `${n.toLocaleString('en-US')} ${n === 1 ? 'record' : 'records'}`;
+    const run = async (body, done) => {
+      const target = v.all ? { filter: params() } : { ids: [...v.sel] };
+      const r = await api('POST', 'bulk/' + entity, { ...target, ...body });
+      v.sel.clear();
+      v.all = false;
+      toast(done(r));
+      await refreshMeta();
+      load();
+    };
+    const setSel = h('select', { 'aria-label': 'Change a field', onchange: async () => {
+      const f = fieldOf(entity, setSel.value);
+      setSel.value = '';
+      if (!f) return;
+      const r = await ask(`Set ${f.label.toLowerCase()} on ${recs}`,
+        [f.type === 'date' ? { key: 'v', label: f.label, type: 'date' }
+          : { key: 'v', label: `${f.label} (leave empty to clear)`, suggest: f.options || [] }], 'Apply');
+      if (r) run({ action: 'set', values: { [f.key]: r.v || null } }, (x) => `${x.count.toLocaleString('en-US')} updated`);
+    } },
+    h('option', { value: '' }, 'Change a field...'),
+    e.fields.filter((f) => f.type === 'select' || f.type === 'date')
+      .map((f) => h('option', { value: f.key }, f.label)));
+    fill(bar,
+      h('b', null, `${n.toLocaleString('en-US')} selected`),
+      !v.all && last.total > v.sel.size && h('button', { class: 'link', type: 'button',
+        onclick: () => { v.all = true; load(); } },
+      `Select all ${last.total.toLocaleString('en-US')} that match`),
+      setSel,
+      entity === 'properties' && h('button', { class: 'btn quiet', type: 'button', onclick: async () => {
+        const r = await ask(`Add ${recs} to a call list`, [
+          { key: 'list', label: 'Call list (pick one or type a new name)', required: true,
+            suggest: fieldOf('calls', 'grp').options },
+          { key: 'priority', label: 'Priority', options: fieldOf('calls', 'priority').options, value: 'Medium' }], 'Add');
+        if (!r || !r.list.trim()) return;
+        run({ action: 'call_list', list: r.list.trim(), priority: r.priority },
+          (x) => `${x.count} added to ${r.list.trim()}` + (x.skipped ? `, ${x.skipped} already on it` : ''));
+      } }, 'Add to call list'),
+      h('button', { class: 'btn quiet danger', type: 'button', onclick: () => {
+        if (confirm(`Delete ${recs}? This cannot be undone.`)) run({ action: 'delete' }, (x) => `${x.count} deleted`);
+      } }, 'Delete'),
+      h('button', { class: 'link', type: 'button',
+        onclick: () => { v.sel.clear(); v.all = false; load(); } }, 'Clear selection'));
+  }
 
   async function load() {
-    const p = new URLSearchParams({ sort: v.sort, limit: whole ? 1000 : PAGE,
+    const p = new URLSearchParams({ ...params(), sort: v.sort, limit: whole ? 1000 : PAGE,
       offset: whole ? 0 : v.offset });
-    if (v.q) p.set('q', v.q);
-    for (const [k, val] of Object.entries(v.f)) if (val) p.set('f.' + k, val);
-    for (const side of ['min', 'max']) {
-      for (const [k, val] of Object.entries(v[side])) if (val) p.set(`${side}.${k}`, val);
-    }
     const d = await api('GET', `list/${entity}?${p}`);
+    last = d;
+    renderBar();
     count.textContent = `${d.total.toLocaleString('en-US')} ${d.total === 1 ? 'record' : 'records'}`;
     if (!d.rows.length) {
       const filtered = v.q || Object.values(v.f).some(Boolean);
@@ -367,7 +434,8 @@ function renderList(entity) {
       return;
     }
     body.className = v.mode === 'board' ? 'board' : 'scroll';
-    fill(body, ...(v.mode === 'board' ? board(entity, d.rows, load) : [table(entity, d.rows, v, load)]));
+    fill(body, ...(v.mode === 'board' ? board(entity, d.rows, load)
+      : [table(entity, d.rows, v, load, selectable && renderBar)]));
     pager.hidden = whole || d.total <= PAGE;
     if (!pager.hidden) {
       const last = Math.min(v.offset + PAGE, d.total);
@@ -415,7 +483,7 @@ function cell(entity, c, row, reload) {
     title: text.length > 30 ? text : null }, text);
 }
 
-function table(entity, rows, v, reload) {
+function table(entity, rows, v, reload, onSel) {
   const cols = ent(entity).columns.map((c) => colDef(entity, c));
   const isTasks = entity === 'tasks';
   const open = drawerStack[drawerStack.length - 1];
@@ -423,6 +491,15 @@ function table(entity, rows, v, reload) {
     class: [isTasks && row.status === 'Done' ? 'done' : '',
       open && open.entity === entity && open.id === row.id ? 'open' : ''].join(' '),
     onclick: () => openDrawer(entity, row.id, true) },
+  onSel && h('td', { class: 'pick', onclick: (ev) => ev.stopPropagation() },
+    h('input', { type: 'checkbox', checked: v.all || v.sel.has(row.id),
+      'aria-label': `Select ${row.name}`,
+      onchange: (ev) => {
+        if (v.all) { v.all = false; rows.forEach((r) => v.sel.add(r.id)); }
+        if (ev.target.checked) v.sel.add(row.id); else v.sel.delete(row.id);
+        syncAll();
+        onSel();
+      } })),
   isTasks && h('td', null, h('input', { type: 'checkbox', checked: row.status === 'Done',
     'aria-label': 'Done', onclick: (ev) => ev.stopPropagation(),
     onchange: async (ev) => {
@@ -441,8 +518,19 @@ function table(entity, rows, v, reload) {
       ...groups[b].map(tr)]);
   } else bodyRows = rows.map(tr);
 
+  const allBox = onSel && h('input', { type: 'checkbox', 'aria-label': 'Select every row on this page',
+    onchange: () => {
+      v.all = false;
+      rows.forEach((r) => (allBox.checked ? v.sel.add(r.id) : v.sel.delete(r.id)));
+      tbody.querySelectorAll('td.pick input').forEach((x) => { x.checked = allBox.checked; });
+      onSel();
+    } });
+  const syncAll = () => { if (allBox) allBox.checked = rows.every((r) => v.all || v.sel.has(r.id)); };
+  const tbody = h('tbody', null, bodyRows);
+  syncAll();
+
   return h('table', null,
-    h('thead', null, h('tr', null, isTasks && h('th', null, ''),
+    h('thead', null, h('tr', null, onSel && h('th', { class: 'pick' }, allBox), isTasks && h('th', null, ''),
       cols.map((c) => {
         const sortable = c.kind === 'field';
         const dir = v.sort === c.key ? ' ↑' : v.sort === '-' + c.key ? ' ↓' : '';
@@ -450,7 +538,7 @@ function table(entity, rows, v, reload) {
           onclick: sortable && (() => { v.sort = v.sort === c.key ? '-' + c.key : c.key; v.offset = 0; reload(); }) },
         c.label + dir);
       }))),
-    h('tbody', null, bodyRows));
+    tbody);
 }
 
 function board(entity, rows, reload) {
@@ -667,11 +755,198 @@ async function openDrawer(entity, id, fresh = false) {
   drawer.scrollTop = 0;
 }
 
+// ----------------------------------------------------------- search box
+// One box that searches every table. Open with Ctrl+K, Cmd+K, or "/".
+
+function openPalette() {
+  const dlg = $('#palette');
+  if (dlg.open) return;
+  let items = [];
+  let active = 0;
+  let timer;
+  let seq = 0;
+  const list = h('div', { class: 'pal-list' });
+  const input = h('input', { type: 'search', 'aria-label': 'Search everything',
+    placeholder: 'Search everything: name, address, owner, phone' });
+  const pick = (it) => { dlg.close(); it.go(); };
+  const draw = () => {
+    if (!items.length) return fill(list, h('p', { class: 'muted' }, 'Nothing found.'));
+    let group = null;
+    fill(list, items.flatMap((it, i) => {
+      const btn = h('button', { type: 'button', class: i === active ? 'on' : '',
+        onclick: () => pick(it), onmousemove: () => { if (active !== i) { active = i; draw(); } } },
+      h('b', null, it.name), it.sub && h('span', null, it.sub));
+      const out = it.group !== group ? [h('div', { class: 'caps' }, it.group), btn] : [btn];
+      group = it.group;
+      return out;
+    }));
+    const on = $('button.on', list);
+    if (on) on.scrollIntoView({ block: 'nearest' });
+  };
+  const run = async () => {
+    const q = input.value.trim();
+    const mine = ++seq;
+    const nav = [['home', 'Home'], ...Object.entries(META.entities).map(([k, e]) => [k, e.label])]
+      .filter(([, label]) => !q || label.toLowerCase().includes(q.toLowerCase()))
+      .map(([k, label]) => ({ group: 'Go to', name: label, go: () => { location.hash = '#/' + k; } }));
+    const found = q ? (await api('GET', 'find?q=' + encodeURIComponent(q))).map((x) => ({
+      group: ent(x.entity).label, name: x.name, sub: x.sub,
+      go: () => openDrawer(x.entity, x.id, true) })) : [];
+    if (mine !== seq) return;
+    items = [...found, ...nav];
+    active = 0;
+    draw();
+  };
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 150); });
+  input.addEventListener('keydown', (ev) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
+    if (step && items.length) {
+      ev.preventDefault();
+      active = (active + step + items.length) % items.length;
+      draw();
+    } else if (ev.key === 'Enter' && items[active]) {
+      ev.preventDefault();
+      pick(items[active]);
+    }
+  });
+  fill(dlg, input, list,
+    h('p', { class: 'pal-foot' }, 'Up and down arrows to move, Enter to open, Esc to close.'));
+  dlg.onclick = (ev) => { if (ev.target === dlg) dlg.close(); };
+  dlg.showModal();
+  input.focus();
+  run();
+}
+
+// -------------------------------------------------------------- call mode
+// Work a call list one entry at a time: who to call, what you know, and one
+// click to record how it went.
+
+const CALL_RESULTS = ['No answer', 'Left voicemail', 'Connected', 'Interested', 'Call back', 'Not interested'];
+
+async function renderCallMode() {
+  const main = $('#main');
+  const v = views.calls || { q: '', f: {} };
+  const p = new URLSearchParams({ limit: 1000, sort: 'name' });
+  if (v.q) p.set('q', v.q);
+  for (const [k, val] of Object.entries(v.f)) if (val) p.set('f.' + k, val);
+  const all = (await api('GET', `list/calls?${p}`)).rows;
+  const due = (r) => !!r.next_follow_up && r.next_follow_up <= META.today;
+  const rank = { High: 0, Medium: 1, Low: 2 };
+  // Without a status filter: entries not called yet, plus follow-ups that are due.
+  const queue = all.filter((r) => v.f.call_status || due(r)
+    || (!r.next_follow_up && ['', 'To Call', 'Follow Up'].includes(r.call_status || '')))
+    .sort((a, b) => (due(b) - due(a)) || ((rank[a.priority] ?? 1) - (rank[b.priority] ?? 1))
+      || String(a.name).localeCompare(String(b.name)));
+  const scope = [v.f.grp || 'All call lists', v.f.call_status, v.f.priority && `${v.f.priority} priority`,
+    v.q && `matching "${v.q}"`].filter(Boolean).join(', ');
+  const tally = {};
+  let i = 0;
+
+  const frame = (countText, ...content) => fill(main,
+    h('div', { class: 'head' }, h('div', { class: 'head-row' },
+      h('h1', null, 'Calling'), h('span', { class: 'count' }, countText),
+      h('div', { class: 'actions' }, h('a', { class: 'btn quiet', href: '#/calls' }, 'Back to call lists')))),
+    ...content);
+
+  async function show() {
+    if (i >= queue.length) {
+      const done = Object.entries(tally);
+      return frame(scope, h('div', { class: 'empty' },
+        h('h2', null, queue.length ? 'List finished.' : 'Nothing to call right now.'),
+        queue.length
+          ? h('p', null, done.length ? done.map(([k, n]) => `${k}: ${n}`).join(', ') + '.' : 'No calls were logged.')
+          : h('p', null, 'This shows entries marked To Call or Follow Up, and any with a follow-up date that has arrived. '
+            + 'To build a list, tick properties on the Properties screen and choose "Add to call list".')));
+    }
+    const d = await api('GET', `record/calls/${queue[i].id}`);
+    const rec = d.record;
+    const link = (d.links.call_property || [])[0];
+    const prop = link ? (await api('GET', `record/properties/${link.id}`)).record : null;
+    const owners = ((d.related || [])[0] || { items: [] }).items;
+    const join = (...xs) => xs.filter(Boolean).join(', ');
+    const facts = prop ? [
+      ['Address', join(prop.property_address, prop.city, [prop.state, prop.zip].filter(Boolean).join(' '))],
+      ['County', prop.county],
+      ['Units', fmt('num', prop.units)],
+      ['Class', join(prop.class, prop.type)],
+      ['Year built', prop.year_built],
+      ['Last sale', join(fmt('date', prop.last_sale_date), fmt('money', prop.last_sale_price),
+        COMPUTED.per_door(prop) && `${fmt('money', COMPUTED.per_door(prop))} per door`)],
+      ['Owner of record', join(prop.owner_name_1, prop.owner_name_2)],
+      ['Owner mailing address', join(prop.owner_address_1, prop.owner_city,
+        [prop.owner_state, prop.owner_zip].filter(Boolean).join(' '))],
+      ['Property notes', prop.notes],
+    ].filter(([, val]) => val) : [];
+
+    const notes = h('textarea', { id: 'cm-notes', placeholder: 'What was said' });
+    const follow = h('input', { id: 'cm-follow', type: 'date', value: '' });
+    const who = owners.length > 1 && h('select', { id: 'cm-who' },
+      owners.map((o) => h('option', { value: o.id }, o.name)));
+    const go = (step) => { i = Math.max(0, i + step); show(); };
+    const log = async (result) => {
+      if (result === 'Call back' && !follow.value) follow.value = isoPlus(7);
+      await api('POST', `call/${rec.id}`, { result, notes: notes.value,
+        next_follow_up: follow.value || null,
+        contact_id: who ? Number(who.value) : owners[0] ? owners[0].id : null });
+      tally[result] = (tally[result] || 0) + 1;
+      toast(`Logged: ${result}` + (follow.value ? `, follow up ${fmt('date', follow.value)}` : ''));
+      go(1);
+    };
+
+    frame(`${i + 1} of ${queue.length}, ${scope}`,
+      h('div', { class: 'work' },
+        h('section', null,
+          h('div', { class: 'caps' }, join(rec.grp, rec.priority && `${rec.priority} priority`,
+            rec.call_status, due(rec) && `follow-up due ${fmt('date', rec.next_follow_up)}`)),
+          h('h2', { class: 'big' }, rec.name),
+          owners.length ? owners.map((o) => h('div', { class: 'who' },
+            h('button', { class: 'link', type: 'button', onclick: () => openDrawer('contacts', o.id, true) }, o.name),
+            o.phone ? h('a', { class: 'phone', href: 'tel:' + String(o.phone).replace(/[^\d+]/g, '') }, o.phone)
+              : h('span', { class: 'muted' }, 'No phone on file')))
+            : h('p', { class: 'muted' }, prop
+              ? 'No owner contact is linked to this property. Open the property to link one.'
+              : 'No property is linked to this entry.'),
+          facts.length ? h('dl', { class: 'facts' },
+            facts.flatMap(([k, val]) => [h('dt', { class: 'caps' }, k), h('dd', null, val)])) : null,
+          rec.call_notes && h('div', null, h('div', { class: 'caps' }, 'Earlier call notes'),
+            h('p', { class: 'prior' }, rec.call_notes)),
+          h('div', { class: 'd-actions' },
+            prop && h('button', { class: 'btn quiet', type: 'button',
+              onclick: () => openDrawer('properties', prop.id, true) }, 'Open property'),
+            h('button', { class: 'btn quiet', type: 'button',
+              onclick: () => openDrawer('calls', rec.id, true) }, 'Open call entry'))),
+        h('section', { class: 'log' },
+          h('div', { class: 'fld' }, h('label', { htmlFor: 'cm-notes' }, 'Notes from this call'), notes),
+          who && h('div', { class: 'fld' }, h('label', { htmlFor: 'cm-who' }, 'Who you called'), who),
+          h('div', { class: 'fld' }, h('label', { htmlFor: 'cm-follow' }, 'Next follow-up'),
+            h('div', { class: 'quick' }, follow,
+              [['Tomorrow', 1], ['1 week', 7], ['1 month', 30], ['3 months', 91]].map(([label, days]) =>
+                h('button', { class: 'btn quiet', type: 'button',
+                  onclick: () => { follow.value = isoPlus(days); } }, label)))),
+          h('div', { class: 'caps' }, 'How did it go'),
+          h('div', { class: 'results-grid' }, CALL_RESULTS.map((r) =>
+            h('button', { class: 'btn', type: 'button', onclick: () => log(r) }, r))),
+          h('div', { class: 'd-actions' },
+            h('button', { class: 'btn quiet', type: 'button', disabled: i === 0, onclick: () => go(-1) }, 'Previous'),
+            h('button', { class: 'btn quiet', type: 'button', onclick: () => go(1) }, 'Skip')))));
+    $('#main .work').scrollTop = 0;
+  }
+  reloadList = show;
+  show();
+}
+
 // ------------------------------------------------------------------ start
 
 document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape' && !$('#dialog').open && !$('#drawer').hidden) closeDrawer();
+  const busy = $('#dialog').open || $('#palette').open;
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName);
+  if (ev.key === 'Escape' && !busy && !$('#drawer').hidden) closeDrawer();
+  else if (!busy && ((ev.key === 'k' && (ev.ctrlKey || ev.metaKey)) || (ev.key === '/' && !typing))) {
+    ev.preventDefault();
+    openPalette();
+  }
 });
+$('#find').addEventListener('click', openPalette);
 $('#backup').addEventListener('click', async () => {
   const r = await api('POST', 'backup');
   toast(`Backup saved: ${r.file}`);

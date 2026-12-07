@@ -134,6 +134,54 @@ class CrmTest(unittest.TestCase):
         self.assertEqual(call("GET", "/api/record/nope/1")[0], 404)
         self.assertEqual(call("GET", "/api/list/properties?sort=id;drop")[0], 200)
 
+    def test_find_bulk_and_call_logging(self):
+        owner = self.new("contacts", name="Bulk Owner", phone="317-555-0111")
+        props = [self.new("properties", name=f"Bulkton {i}", county="Bulk",
+                          _links={"owner": [owner]}) for i in range(3)]
+        _, found = call("GET", "/api/find?q=bulkton")
+        self.assertEqual({x["entity"] for x in found}, {"properties"})
+        self.assertEqual(len(found), 3)
+        # Set a field on everything matching a filter.
+        _, r = call("POST", "/api/bulk/properties", {
+            "filter": {"f.county": "Bulk"}, "action": "set",
+            "values": {"class": "Apartments"}})
+        self.assertEqual(r["count"], 3)
+        _, lst = call("GET", "/api/list/properties?f.class=Apartments&q=bulkton")
+        self.assertEqual(lst["total"], 3)
+        # Add to a call list twice: the second pass adds nothing.
+        body = {"ids": props, "action": "call_list", "list": "Bulk calls"}
+        self.assertEqual(call("POST", "/api/bulk/properties", body)[1]["count"], 3)
+        _, again = call("POST", "/api/bulk/properties", body)
+        self.assertEqual((again["count"], again["skipped"]), (0, 3))
+        _, calls = call("GET", "/api/list/calls?f.grp=Bulk+calls")
+        self.assertEqual(calls["total"], 3)
+        entry = calls["rows"][0]
+        self.assertEqual(entry["call_status"], "To Call")
+        # Work one entry.
+        _, d = call("GET", f"/api/record/calls/{entry['id']}")
+        self.assertEqual(d["related"][0]["items"][0]["phone"], "317-555-0111")
+        _, d = call("POST", f"/api/call/{entry['id']}", {
+            "result": "Call back", "notes": "Try after lunch",
+            "next_follow_up": "2031-02-03", "contact_id": owner})
+        self.assertEqual(d["record"]["call_status"], "Follow Up")
+        self.assertEqual(d["record"]["next_follow_up"], "2031-02-03")
+        self.assertIn("Call back: Try after lunch", d["record"]["call_notes"])
+        _, a = call("GET", f"/api/record/activities/{d['activity_id']}")
+        self.assertEqual(a["record"]["outcome"], "Call Back")
+        self.assertEqual(a["links"]["activity_contact"][0]["id"], owner)
+        self.assertEqual(len(a["links"]["activity_building"]), 1)
+        self.assertEqual(call("POST", f"/api/call/{entry['id']}",
+                              {"result": "Shrug"})[0], 400)
+        # Bulk delete removes the records and their links.
+        _, r = call("POST", "/api/bulk/properties",
+                    {"ids": props, "action": "delete"})
+        self.assertEqual(r["count"], 3)
+        _, c = call("GET", f"/api/record/contacts/{owner}")
+        self.assertEqual(c["links"]["owner"], [])
+        self.assertEqual(call("POST", "/api/bulk/properties",
+                              {"action": "delete"})[0], 400)
+        self.assertEqual(call("GET", "/api/help")[0], 200)
+
     def test_refuses_other_sites(self):
         body = {"name": "x"}
         self.assertEqual(call("POST", "/api/record/contacts", body,
